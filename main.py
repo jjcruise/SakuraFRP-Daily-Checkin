@@ -199,77 +199,208 @@ def env_flag(name, default="false"):
 
 
 def get_notify_policy():
-    """邮件通知策略
+    """推送通知策略
 
     - none:         从不发送
-    - failure_only: 仅最终失败时发送（默认，日常成功不打扰）
+    - failure_only: 仅最终失败时推送（默认，日常成功不打扰）
     - change:       最终失败 + 本次新签到成功（跳过"今日已签到"这类无变化场景）
-    - all:          每次运行都发送（旧行为）
+    - all:          每次运行都推送（旧行为）
     """
-    policy = os.getenv("EMAIL_NOTIFY_POLICY", "failure_only").strip().lower()
+    # 兼容旧变量名 EMAIL_NOTIFY_POLICY
+    policy = (os.getenv("NOTIFY_POLICY") or os.getenv("EMAIL_NOTIFY_POLICY") or "failure_only").strip().lower()
     if policy not in ("none", "failure_only", "change", "all"):
         policy = "failure_only"
     return policy
 
 
-# 单次运行只允许发出一封邮件，避免"失败邮件 + 告警邮件"重复轰炸
-_email_sent_in_run = False
+# 单次运行只允许发出一次通知，避免"失败通知 + 告警通知"重复轰炸
+_notification_sent_in_run = False
+
+# Telegram 单条消息长度上限（含标题），预留余量
+TELEGRAM_MAX_TEXT_LEN = 3900
 
 
-def send_email_notification(subject, contents, logger=None, allow_duplicate=False):
-    """发送邮件通知的通用函数"""
-    global _email_sent_in_run
+def _http_post_json(url, payload, timeout=20):
+    """标准库实现的 JSON POST，避免引入额外依赖"""
+    import urllib.request
+    import urllib.error
 
-    enabled = env_flag("EMAIL_NOTIFY_ENABLED")
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json; charset=utf-8"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        body = resp.read().decode("utf-8", "replace")
+        return resp.status, body
+
+
+def bark_configured():
+    """是否配置了 Bark（配了才推，没配就静默跳过）"""
+    if not env_flag("BARK_ENABLED", "true"):
+        return False
+    return bool(os.getenv("BARK_KEY", "").strip() or os.getenv("BARK_PUSH_URL", "").strip())
+
+
+def telegram_configured():
+    """是否配置了 Telegram（令牌与 chat_id 都填才算）"""
+    if not env_flag("TELEGRAM_ENABLED", "true"):
+        return False
+    return bool(os.getenv("TELEGRAM_BOT_TOKEN", "").strip() and os.getenv("TELEGRAM_CHAT_ID", "").strip())
+
+
+def send_bark_notification(subject, contents, logger=None):
+    """Bark 推送到 iOS 设备
+
+    默认只需 BARK_KEY（服务端默认官方 https://api.day.app）：
+    - BARK_KEY: Bark App 里复制的设备 Key，留空则不发 Bark
+    - BARK_SERVER: 可选，自建服务端时修改（留空则用官方）
+    - BARK_PUSH_URL: 高级用法，直接给完整推送地址，如 https://api.day.app/<key>
+    """
+    push_url = os.getenv("BARK_PUSH_URL", "").strip()
+    bark_key = os.getenv("BARK_KEY", "").strip()
+    if not env_flag("BARK_ENABLED", "true") or not (push_url or bark_key):
+        if logger:
+            logger.log_debug("未配置 BARK_KEY，跳过 Bark 推送")
+        return False
+
+    bark_server = os.getenv("BARK_SERVER", "").strip() or "https://api.day.app"
+    if not bark_server.startswith(("http://", "https://")):
+        bark_server = "https://" + bark_server
+    bark_server = bark_server.rstrip("/")
+
+    if push_url:
+        url = push_url.rstrip("/")
+        payload = {
+            "title": subject,
+            "body": contents,
+        }
+    else:
+        url = f"{bark_server}/push"
+        payload = {
+            "device_key": bark_key,
+            "title": subject,
+            "body": contents,
+        }
+
+    group = os.getenv("BARK_GROUP", "").strip()
+    if group:
+        payload["group"] = group
+    level = os.getenv("BARK_LEVEL", "").strip()
+    if level:
+        payload["level"] = level
+
+    try:
+        status, body_text = _http_post_json(url, payload)
+        if status != 200:
+            raise RuntimeError(f"HTTP {status}: {body_text[:200]}")
+        print("[INFO] Bark 推送已发送")
+        if logger:
+            logger.log_info("Bark 推送已发送")
+        return True
+    except Exception as e:
+        print(f"[ERROR] Bark 推送失败: {e}")
+        if logger:
+            logger.log_exception(type(e).__name__, str(e), traceback.format_exc())
+        return False
+
+
+def send_telegram_notification(subject, contents, logger=None):
+    """Telegram Bot 推送（TELEGRAM_BOT_TOKEN 或 TELEGRAM_CHAT_ID 留空则不发）"""
+    bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
+    if not env_flag("TELEGRAM_ENABLED", "true") or not bot_token or not chat_id:
+        if logger:
+            logger.log_debug("未配置 Telegram（TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID），跳过推送")
+        return False
+
+    text = f"{subject}\n\n{contents}"
+    if len(text) > TELEGRAM_MAX_TEXT_LEN:
+        text = text[: TELEGRAM_MAX_TEXT_LEN - 15] + "\n...(内容过长已截断)"
+
+    url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    thread_id = os.getenv("TELEGRAM_MESSAGE_THREAD_ID", "").strip()
+    if thread_id:
+        try:
+            payload["message_thread_id"] = int(thread_id)
+        except Exception:
+            pass
+
+    try:
+        status, body_text = _http_post_json(url, payload)
+        if status != 200:
+            raise RuntimeError(f"HTTP {status}: {body_text[:200]}")
+        try:
+            parsed = json.loads(body_text)
+            if not parsed.get("ok", True):
+                raise RuntimeError(f"Telegram 返回失败: {body_text[:200]}")
+        except json.JSONDecodeError:
+            pass
+        print("[INFO] Telegram 推送已发送")
+        if logger:
+            logger.log_info("Telegram 推送已发送")
+        return True
+    except Exception as e:
+        # 不要把 bot token 打进日志
+        safe_err = str(e).replace(bot_token, "***")
+        print(f"[ERROR] Telegram 推送失败: {safe_err}")
+        if logger:
+            logger.log_exception(type(e).__name__, safe_err, traceback.format_exc().replace(bot_token, "***"))
+        return False
+
+
+def send_notification(subject, contents, logger=None, allow_duplicate=False):
+    """推送通知总入口：并发发送 Bark 与 Telegram"""
+    global _notification_sent_in_run
+
+    enabled = env_flag("NOTIFY_ENABLED", os.getenv("EMAIL_NOTIFY_ENABLED", "false"))
     if not enabled:
         return False
 
     if get_notify_policy() == "none":
         if logger:
-            logger.log_debug("邮件策略为 none，跳过发送")
+            logger.log_debug("通知策略为 none，跳过发送")
         return False
 
-    if _email_sent_in_run and not allow_duplicate:
-        msg = "本次运行已发送过邮件，跳过重复通知"
+    if _notification_sent_in_run and not allow_duplicate:
+        msg = "本次运行已发送过通知，跳过重复通知"
         print(f"[INFO] {msg}")
         if logger:
             logger.log_debug(msg)
         return False
 
-    smtp_user = os.getenv("EMAIL_SMTP_USER", "").strip()
-    smtp_password = os.getenv("EMAIL_SMTP_PASSWORD", "").strip()
-    smtp_host = os.getenv("EMAIL_SMTP_HOST", "smtp.qq.com").strip() or "smtp.qq.com"
-    to_raw = os.getenv("EMAIL_TO", smtp_user).strip()
-    to_list = [x.strip() for x in to_raw.split(",") if x.strip()]
+    if not (bark_configured() or telegram_configured()):
+        msg = "未配置任何推送渠道（BARK_KEY / TELEGRAM_BOT_TOKEN+TELEGRAM_CHAT_ID），跳过推送"
+        print(f"[INFO] {msg}")
+        if logger:
+            logger.log_debug(msg)
+        return False
 
-    if not smtp_user or not smtp_password or not to_list:
-        msg = "邮件通知已启用，但 SMTP 配置不完整（EMAIL_SMTP_USER / EMAIL_SMTP_PASSWORD / EMAIL_TO）"
+    sent = False
+    if send_bark_notification(subject, contents, logger=logger):
+        sent = True
+    if send_telegram_notification(subject, contents, logger=logger):
+        sent = True
+
+    if not sent:
+        msg = "推送通知已配置但全部发送失败（检查 Bark / Telegram 通道与日志）"
         print(f"[WARNING] {msg}")
         if logger:
             logger.log_error(msg)
         return False
 
-    try:
-        import yagmail
-        yagmail.SMTP(
-            user=smtp_user,
-            password=smtp_password,
-            host=smtp_host,
-        ).send(
-            to=to_list,
-            subject=subject,
-            contents=contents,
-        )
-        _email_sent_in_run = True
-        print(f"[INFO] 邮件通知已发送: {', '.join(to_list)}")
-        if logger:
-            logger.log_info(f"邮件通知已发送: {', '.join(to_list)}")
-        return True
-    except Exception as e:
-        print(f"[ERROR] 邮件发送失败: {e}")
-        if logger:
-            logger.log_exception(type(e).__name__, str(e), traceback.format_exc())
-        return False
+    _notification_sent_in_run = True
+    print("[INFO] 推送通知发送完成")
+    if logger:
+        logger.log_info("推送通知发送完成")
+    return True
 
 def load_alert_state():
     """读取连续失败告警状态"""
@@ -294,10 +425,10 @@ def save_alert_state(state):
         pass
 
 def update_failure_alert_state(success, reason="", logger=None):
-    """更新连续失败计数并在达到阈值时发送告警邮件
+    """更新连续失败计数并在达到阈值时发送告警通知
 
-    注意：告警邮件与失败邮件共用单次运行的发送额度，
-    已发过失败邮件时这里不会再发第二封。
+    注意：告警通知与失败通知共用单次运行的发送额度，
+    已发过失败通知时这里不会再发第二条。
     """
     alert_enabled = env_flag("FAIL_ALERT_ENABLED", "true")
     threshold_str = os.getenv("FAIL_ALERT_THRESHOLD", "2").strip()
@@ -344,7 +475,7 @@ def update_failure_alert_state(success, reason="", logger=None):
         f"日志目录：{BASE_DIR / 'logs'}"
     )
 
-    if send_email_notification(subject, contents, logger=logger):
+    if send_notification(subject, contents, logger=logger):
         state["last_alerted_failures"] = current_failures
         save_alert_state(state)
 
@@ -390,14 +521,14 @@ def capture_locator_screenshot(locator, logger=None, name="元素", attempts=3, 
         raise last_error
     raise RuntimeError(f"{name}截图失败")
 
-def send_success_email(
+def send_success_notification(
     logger=None,
     before_traffic_bytes=None,
     reward_traffic_bytes=None,
     after_traffic_bytes=None,
     account_name="unknown",
 ):
-    """签到成功（含已签到）后发送邮件通知"""
+    """签到成功（含已签到）后发送推送通知"""
     subject = f"SakuraFRP 签到成功通知 - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
     before_text = format_traffic(before_traffic_bytes)
     reward_text = format_traffic(reward_traffic_bytes)
@@ -417,10 +548,10 @@ def send_success_email(
         f"日志文件：{log_file_path}"
     )
 
-    send_email_notification(subject, contents, logger=logger)
+    send_notification(subject, contents, logger=logger)
 
-def send_failure_email(reason, logger=None, account_name="unknown"):
-    """最终失败后发送邮件通知"""
+def send_failure_notification(reason, logger=None, account_name="unknown"):
+    """最终失败后发送推送通知"""
     subject = f"[失败] SakuraFRP 签到失败通知 - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"
     host_name = os.uname().nodename if hasattr(os, "uname") else "unknown"
     local_ip = get_local_ip()
@@ -443,7 +574,7 @@ def send_failure_email(reason, logger=None, account_name="unknown"):
         f"日志文件：{log_file_path}"
     )
 
-    send_email_notification(subject, contents, logger=logger)
+    send_notification(subject, contents, logger=logger)
 
 # ---------------- 使用专业库识别缺口 ----------------
 def identify_gap_with_library(bg_img_bytes, logger=None):
@@ -2210,7 +2341,7 @@ def main():
                     if logger:
                         logger.log_error(f"截图保存失败（不影响主流程）: {e}")
 
-        # 邮件通知：按策略决定是否打扰
+        # 推送通知：按策略决定是否打扰
         policy = get_notify_policy()
         if final_success:
             run_success = True
@@ -2221,11 +2352,11 @@ def main():
             elif policy == "change":
                 should_notify = newly_signed
             else:
-                # none / failure_only：成功不发邮件
+                # none / failure_only：成功不发通知
                 should_notify = False
 
             if should_notify:
-                send_success_email(
+                send_success_notification(
                     logger,
                     before_traffic_bytes=before_traffic_bytes,
                     reward_traffic_bytes=reward_traffic_bytes,
@@ -2233,13 +2364,13 @@ def main():
                     account_name=username,
                 )
             elif logger:
-                logger.log_debug(f"邮件策略 {policy}：签到成功不发送通知（新签到={newly_signed}）")
+                logger.log_debug(f"通知策略 {policy}：签到成功不发送通知（新签到={newly_signed}）")
         else:
             suppress_fail_email = env_flag("SUPPRESS_FAIL_EMAIL")
             if not suppress_fail_email:
-                send_failure_email(failure_reason, logger=logger, account_name=username)
+                send_failure_notification(failure_reason, logger=logger, account_name=username)
             elif logger:
-                logger.log_debug("中间轮次失败，按配置抑制失败邮件")
+                logger.log_debug("中间轮次失败，按配置抑制失败通知")
 
         update_failure_alert_state(run_success, failure_reason, logger)
         

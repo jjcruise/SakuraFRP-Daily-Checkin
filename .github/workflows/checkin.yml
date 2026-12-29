@@ -2,9 +2,11 @@ name: SakuraFRP Daily Check-in
 
 on:
   schedule:
-    # 12:07 Asia/Shanghai == 04:07 UTC
-    # 避开整点可显著降低 GitHub schedule 延迟/丢触发概率
-    - cron: '7 4 * * *'
+    # 03:20 UTC == 11:20 Asia/Shanghai
+    # 提前 40 分钟触发 cron，再由工作流随机延时到 SCHEDULE_TIME±30 分钟的秒级时间点
+    # 既避开整点 cron 延迟/丢触发，也避免每天固定时刻被识别为机器行为
+    # 注意：若要改小的 SCHEDULE_TIME，需同步改 cron（cron = SCHEDULE_TIME - 40 分钟，换算成 UTC）
+    - cron: '20 3 * * *'
   workflow_dispatch:
 
 concurrency:
@@ -14,9 +16,10 @@ concurrency:
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 120
     env:
       TZ: Asia/Shanghai
+      SCHEDULE_TIME: ${{ vars.SCHEDULE_TIME || '12:00' }}
 
     steps:
       - name: Checkout
@@ -47,15 +50,17 @@ jobs:
           ZHIPU_MODEL_VISION=glm-4.6v-flash
           ZHIPU_MODEL_VISION_FALLBACK=glm-4v-flash
           ZHIPU_MODEL_TEXT=glm-4.7-flash
-          SCHEDULE_TIME=12:00
+          SCHEDULE_TIME=${SCHEDULE_TIME}
           HTTP_PROXY=${{ secrets.HTTP_PROXY }}
           USE_STATE_CACHE=false
-          EMAIL_NOTIFY_ENABLED=true
-          EMAIL_NOTIFY_POLICY=${{ vars.EMAIL_NOTIFY_POLICY || 'failure_only' }}
-          EMAIL_SMTP_HOST=smtp.qq.com
-          EMAIL_SMTP_USER=${{ secrets.EMAIL_SMTP_USER }}
-          EMAIL_SMTP_PASSWORD=${{ secrets.EMAIL_SMTP_PASSWORD }}
-          EMAIL_TO=${{ secrets.EMAIL_TO }}
+          NOTIFY_ENABLED=true
+          NOTIFY_POLICY=${{ vars.NOTIFY_POLICY || 'failure_only' }}
+          BARK_KEY=${{ secrets.BARK_KEY }}
+          BARK_SERVER=${{ vars.BARK_SERVER }}
+          BARK_GROUP=${{ vars.BARK_GROUP }}
+          TELEGRAM_BOT_TOKEN=${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID=${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_MESSAGE_THREAD_ID=${{ vars.TELEGRAM_MESSAGE_THREAD_ID }}
           FAIL_ALERT_ENABLED=false
           FAIL_ALERT_THRESHOLD=2
           CAPTCHA_EXTRA_ROUND_ENABLED=true
@@ -65,6 +70,36 @@ jobs:
           CHECKIN_MAX_RETRIES=5
           CHECKIN_RETRY_INTERVAL_SECONDS=30
           EOF
+
+      - name: Randomized Schedule Delay
+        shell: bash
+        env:
+          SCHEDULE_TIME: ${{ vars.SCHEDULE_TIME || '12:00' }}
+        run: |
+          python - <<'PY'
+          import os, random, time
+          from datetime import datetime, timedelta
+
+          schedule_time = os.environ.get("SCHEDULE_TIME", "12:00").strip()
+          try:
+              hh, mm = [int(x) for x in schedule_time.split(":")[:2]]
+          except Exception:
+              hh, mm = 12, 0
+
+          now = datetime.now()
+          base = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+          # ±30 分钟窗口内随机取秒级时间点，避免每天固定时刻
+          offset_seconds = random.randint(-1800, 1800)
+          target = base + timedelta(seconds=offset_seconds)
+          wait = (target - datetime.now()).total_seconds()
+
+          print(f"[INFO] SCHEDULE_TIME={schedule_time}, 随机目标={target.strftime('%H:%M:%S')}, offset={offset_seconds}s")
+          if wait > 0:
+              print(f"[INFO] 等待 {wait:.0f} 秒后开始签到")
+              time.sleep(wait)
+          else:
+              print("[INFO] 目标时间已过（cron 延迟或 SCHEDULE_TIME 早于 cron），立即开始签到")
+          PY
 
       - name: Run Check-in With Retries
         shell: bash

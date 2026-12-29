@@ -450,6 +450,68 @@ def test_scheduled_script():
     
     return all_passed
 
+def test_notification_channels():
+    """测试推送通知（Bark / Telegram）与随机定时配置"""
+    print_test_header("推送通知与随机定时检查")
+
+    all_passed = True
+    env_example = BASE_DIR / "env.example"
+    main_file = BASE_DIR / "main.py"
+    workflow_file = BASE_DIR / ".github" / "workflows" / "checkin.yml"
+
+    try:
+        env_content = env_example.read_text(encoding="utf-8")
+        for key in ("NOTIFY_ENABLED", "NOTIFY_POLICY", "BARK_KEY", "BARK_SERVER",
+                    "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID"):
+            if key in env_content:
+                print_result(True, f"env.example 包含 {key}")
+            else:
+                print_result(False, f"env.example 缺少 {key}")
+                all_passed = False
+        if "EMAIL_SMTP" in env_content:
+            print_result(False, "env.example 仍存在邮件配置（EMAIL_SMTP*）")
+            all_passed = False
+        else:
+            print_result(True, "env.example 已移除邮件配置")
+    except Exception as e:
+        print_result(False, f"读取 env.example 失败: {e}")
+        all_passed = False
+
+    try:
+        main_content = main_file.read_text(encoding="utf-8")
+        for func_name in ("send_bark_notification", "send_telegram_notification", "send_notification"):
+            if f"def {func_name}" in main_content:
+                print_result(True, f"main.py 定义了 {func_name}")
+            else:
+                print_result(False, f"main.py 缺少 {func_name}")
+                all_passed = False
+        if "yagmail" in main_content:
+            print_result(False, "main.py 仍引用 yagmail（邮件未移除）")
+            all_passed = False
+        else:
+            print_result(True, "main.py 已不再依赖 yagmail")
+    except Exception as e:
+        print_result(False, f"读取 main.py 失败: {e}")
+        all_passed = False
+
+    try:
+        workflow_content = workflow_file.read_text(encoding="utf-8")
+        if "Randomized Schedule Delay" in workflow_content:
+            print_result(True, "工作流包含随机延时步骤")
+        else:
+            print_result(False, "工作流缺少随机延时步骤")
+            all_passed = False
+        if "1800" in workflow_content:
+            print_result(True, "工作流包含 ±30 分钟（±1800秒）随机窗口")
+        else:
+            print_result(False, "工作流缺少 ±30 分钟随机窗口")
+            all_passed = False
+    except Exception as e:
+        print_result(False, f"读取工作流失败: {e}")
+        all_passed = False
+
+    return all_passed
+
 def test_dependencies():
     """测试依赖安装"""
     print_test_header("依赖检查")
@@ -548,6 +610,7 @@ def main():
         ("AI服务模块", test_ai_service),
         ("智谱AI API", test_zhipu_api),
         ("定时脚本", test_scheduled_script),
+        ("推送通知", test_notification_channels),
         ("依赖检查", test_dependencies),
     ]
     
