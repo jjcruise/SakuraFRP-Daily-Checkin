@@ -122,6 +122,9 @@ python main.py --both
 - `BARK_SERVER`: 可选，自建 Bark 服务端才需修改（默认 `https://api.day.app`）
 - `TELEGRAM_ENABLED` / `TELEGRAM_BOT_TOKEN` / `TELEGRAM_CHAT_ID`: Telegram 推送
 - `ZHIPU_API_KEY`: 智谱 API Key
+- `ZHIPU_MODEL_VISION`: 验证码视觉模型（默认 `glm-4.6v-flash`）
+- `ZHIPU_MODEL_VISION_FALLBACK`: 视觉备用模型（默认 `glm-4v-flash`，主模型 429/1305 时自动切换）
+- `ZHIPU_MODEL_TEXT`: 语义匹配文本模型（默认 `glm-4.7-flash`）
 - `ZHIPU_MODEL_VISION`: 视觉模型（默认 `glm-4.6v-flash`）
 - `ZHIPU_MODEL_VISION_FALLBACK`: 视觉备用模型（默认 `glm-4v-flash`，主模型返回 429/1305 时自动切换）
 - `ZHIPU_MODEL_TEXT`: 文本模型（默认 `glm-4.7-flash`）
@@ -192,7 +195,12 @@ GitHub Actions 使用 UTC 时区。
 - `BARK_SERVER`（可选，仅自建服务端才需改）
 - `HTTP_PROXY` (可选)
 
-可选 Variables：`SCHEDULE_TIME`、`NOTIFY_POLICY`、`BARK_SERVER`、`BARK_GROUP`、`TELEGRAM_MESSAGE_THREAD_ID`。
+可选 Variables：`SCHEDULE_TIME`、`NOTIFY_POLICY`、`BARK_SERVER`、`BARK_GROUP`、`TELEGRAM_MESSAGE_THREAD_ID`、
+`ZHIPU_MODEL_VISION`、`ZHIPU_MODEL_VISION_FALLBACK`、`ZHIPU_MODEL_TEXT`。
+
+其中文字/视觉模型不填则用默认值（`glm-4.6v-flash` / `glm-4v-flash` / `glm-4.7-flash`）；
+想换模型（比如视觉换成 `glm-4.5v`、文本换成 `glm-4.5`）只需在 Variables 里加同名变量，不需要改代码。
+工作流会在安装依赖后跑 `Verify Dependencies` 步骤，先自检 Pillow/playwright/zhipuai 等依赖并打印当前使用的模型名。
 
 工作流会基于这些 Secrets 动态生成运行时的 `.env` 和 `account.txt`。
 

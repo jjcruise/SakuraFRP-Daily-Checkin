@@ -37,6 +37,26 @@ jobs:
           pip install -r requirements.txt
           python -m playwright install --with-deps chromium
 
+      - name: Verify Dependencies
+        env:
+          ZHIPU_MODEL_VISION: ${{ vars.ZHIPU_MODEL_VISION || 'glm-4.6v-flash' }}
+          ZHIPU_MODEL_VISION_FALLBACK: ${{ vars.ZHIPU_MODEL_VISION_FALLBACK || 'glm-4v-flash' }}
+          ZHIPU_MODEL_TEXT: ${{ vars.ZHIPU_MODEL_TEXT || 'glm-4.7-flash' }}
+        run: |
+          python - <<'PY'
+          import os
+          import PIL, playwright, zhipuai, dotenv, numpy, pytweening
+          from PIL import Image
+          from playwright.sync_api import sync_playwright
+          import main, ai_service
+          print(f"[INFO] 依赖自检通过: Pillow={PIL.__version__}")
+          print("[INFO] 智谱模型: 视觉=%s 备用=%s 文本=%s" % (
+              os.getenv("ZHIPU_MODEL_VISION"),
+              os.getenv("ZHIPU_MODEL_VISION_FALLBACK"),
+              os.getenv("ZHIPU_MODEL_TEXT"),
+          ))
+          PY
+
       - name: Prepare Runtime Config
         shell: bash
         run: |
@@ -47,9 +67,9 @@ jobs:
 
           cat > .env <<EOF
           ZHIPU_API_KEY=${{ secrets.ZHIPU_API_KEY }}
-          ZHIPU_MODEL_VISION=glm-4.6v-flash
-          ZHIPU_MODEL_VISION_FALLBACK=glm-4v-flash
-          ZHIPU_MODEL_TEXT=glm-4.7-flash
+          ZHIPU_MODEL_VISION=${{ vars.ZHIPU_MODEL_VISION || 'glm-4.6v-flash' }}
+          ZHIPU_MODEL_VISION_FALLBACK=${{ vars.ZHIPU_MODEL_VISION_FALLBACK || 'glm-4v-flash' }}
+          ZHIPU_MODEL_TEXT=${{ vars.ZHIPU_MODEL_TEXT || 'glm-4.7-flash' }}
           SCHEDULE_TIME=${SCHEDULE_TIME}
           HTTP_PROXY=${{ secrets.HTTP_PROXY }}
           USE_STATE_CACHE=false
